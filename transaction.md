@@ -1,6 +1,6 @@
 # Agent Transaction Protocol (ATP) — Layer 7 Governance
 
-**Version:** 1.1.0
+**Version:** 1.2.0
 **Status:** Published
 **Layer:** 7 — Governance (Agent OSI Model)
 **License:** CC BY 4.0
@@ -73,9 +73,9 @@ Three guarantee levels for agent actions: ATP-1 (best-effort, fire-and-forget), 
 ## 4. Action Lifecycle
 
 ```
-INTENDED → APPROVED (if required) → EXECUTING → COMPLETED | FAILED | ROLLED_BACK
-                                                       ↓
-                                                  ROLLING_BACK → ROLLED_BACK
+INTENDED → APPROVED (if required) → EXECUTING → COMPLETED | FAILED
+                                            ↓
+                                       COMPENSATING → COMPENSATED
 ```
 
 | State | Meaning |
@@ -83,10 +83,12 @@ INTENDED → APPROVED (if required) → EXECUTING → COMPLETED | FAILED | ROLLE
 | **INTENDED** | Agent declared intent. Logged. Not yet executed. |
 | **APPROVED** | Human or compliance gate approved. Ready to execute. |
 | **EXECUTING** | Action is in progress. |
-| **COMPLETED** | Action succeeded. Confirmation logged. |
+| **COMPLETED** | Action succeeded. Confirmation logged. **State never mutated — compensation creates a new event.** |
 | **FAILED** | Action failed. Error logged. May be retried with same idempotency key. |
-| **ROLLING_BACK** | Undo in progress. |
-| **ROLLED_BACK** | Undo complete. System returned to pre-action state. |
+| **COMPENSATING** | Undo in progress (new event, not a mutation of the original action record). |
+| **COMPENSATED** | Undo complete. Original COMPLETED record preserved alongside compensation event. |
+
+**Append-only compensation:** When rollback is required (e.g. ATP-3), a *new* action event is created with a `compensates: <original_action_id>` pointer. The original action's COMPLETED record is **never mutated** — the full timeline is preserved for audit. This replaces the earlier state-mutation model where the original action transitioned to ROLLED_BACK, which destroyed the auditable trail of the original completion.
 
 ---
 
@@ -143,7 +145,7 @@ Actions declare one of three guarantee levels:
 ## 6. Action Schema
 
 ```yaml
-atp_version: "1.1.0-draft"
+atp_version: "1.2.0"
 action_id: "act-20260505-001"
 idempotency_key: "deploy-project-dashboard-v3"
 guarantee_level: "atp-2"        # atp-1 | atp-2 | atp-3
@@ -164,6 +166,13 @@ action:
     tenant: "contoso.sharepoint.com"
     site: "/sites/appcatalog"
     
+# Input integrity (v1.2.0)
+input_digest: "sha256:3f4b5c..."      # digest of input parameters for auditability
+material_digest: "sha256:a1b2c3..."   # digest of material/output produced
+
+# Classification
+side_effect_class: "write"            # read | write | external | human
+    
 # Safety
 reversible: true
 rollback:
@@ -172,6 +181,9 @@ rollback:
   parameters:
     package_id: "project-dashboard"
     tenant: "contoso.sharepoint.com"
+
+# Compensation (append-only, v1.2.0)
+compensated_by: null                  # action_id of the compensation event, if any
 
 # Timing
 created_at: "2026-05-05T21:00:00Z"
@@ -191,9 +203,21 @@ compliance:
   sign_off_by: null
   evidence_required: false
 
+# Environment (v1.2.0)
+component_version: "spfx-builder@3.2.1"
+config_hash: "sha256:d4e5f6..."       # hash of configuration at time of execution
+
+# Policy decision (v1.2.0)
+policy:
+  policy_ref: "deploy-policy-v2.1"
+  decision: "APPROVED"                 # APPROVED | DENIED | ESCALATED
+  applied_by: "policy-engine-v1"
+  decided_at: "2026-05-05T20:59:00Z"
+
 # Result (populated after execution)
 result:
   state: "COMPLETED"
+  stop_reason: "success"                # success | timeout | unauthorized | policy_denied | system_error | user_cancelled
   completed_at: "2026-05-05T21:01:15Z"
   duration_seconds: 75
   retry_count: 1
@@ -201,6 +225,12 @@ result:
     package_id: "project-dashboard-v3.2.1"
     deployed_to: "https://contoso.sharepoint.com/sites/appcatalog"
   error: null
+
+# Verification verdict (v1.2.0)
+verification:
+  verdict: "MATCH"                      # MATCH | DRIFT | UNVERIFIABLE
+  verified_at: "2026-05-05T21:01:20Z"
+  verifier_id: "audit-service-v1"
 ```
 
 ---
@@ -223,6 +253,8 @@ audit_entry:
   duration_seconds: 75
   human_approver: null
   regulation_refs: []
+  verification_verdict: "MATCH"        # audit-time classification of this trail
+  compensated_by: null                 # action_id of compensation event, if rollback occurred
   hash: "sha256:a1b2c3d4..."    # hash of entire action record for tamper detection
   previous_hash: "sha256:..."   # chain to previous entry (append-only log)
 ```
@@ -292,10 +324,11 @@ That's 200 lines of Python. Full protocol is 500 lines.
 
 | Component | Status |
 |-----------|--------|
-| Protocol spec | Draft 1.0.0 |
-| Action schema | Complete |
+| Protocol spec | **v1.2.0 published** |
+| Action schema | v1.2.0 (richer receipt: digests, component version, side-effect class, typed stop reason, verification verdict, policy decision) |
 | Guarantee levels (ATP-1,2,3) | Defined |
-| Audit trail schema | Defined |
+| Append-only compensation | Defined (replaces state-mutation rollback) |
+| Audit trail schema | Extended (verification verdict + compensation pointer) |
 | Regulated extension (ATP-R) | Draft |
 | Reference implementation | Not yet built |
 | Audit trail API | Not yet built |
@@ -314,6 +347,7 @@ That's 200 lines of Python. Full protocol is 500 lines.
 
 | Version | Date | Changes |
 |---------|------|---------|
+| 1.2.0 | 2026-06-28 | Append-only compensation model (replaces state-mutation rollback). Richer receipt shape: input/material digests, component version + config hash, side-effect class, typed stop reason, verification verdict, policy decision record. Updated audit trail schema. Credit: HarperZ9 (Haystack #11266) for peer review. |
 | 1.1.0 | 2026-06-20 | Moved inline implementation examples to versioned example directories. Spec definitions unchanged. |
 | 1.0.0 | — | Initial specification. |
 
@@ -321,9 +355,9 @@ That's 200 lines of Python. Full protocol is 500 lines.
 
 Implementation examples for this version:
 
-| Language | File |
-|----------|------|
-| Python | [transaction/v1.1.0/python.md](transaction/v1.1.0/python.md) |
-| TypeScript | [transaction/v1.1.0/typescript.md](transaction/v1.1.0/typescript.md) |
-| cURL | [transaction/v1.1.0/curl.md](transaction/v1.1.0/curl.md) |
+| Language | v1.1.0 | v1.2.0 |
+|----------|--------|--------|
+| Python | [v1.1.0/python.md](transaction/v1.1.0/python.md) | [v1.2.0/python.md](transaction/v1.2.0/python.md) |
+| TypeScript | [v1.1.0/typescript.md](transaction/v1.1.0/typescript.md) | [v1.2.0/typescript.md](transaction/v1.2.0/typescript.md) |
+| cURL | [v1.1.0/curl.md](transaction/v1.1.0/curl.md) | [v1.2.0/curl.md](transaction/v1.2.0/curl.md) |
 
